@@ -1,5 +1,6 @@
 """
 test_header_size - Test to verify header size in Beast front end using s3cmd
+Polarion ID: CEPH-83574691, CEPH-83574692
 
 Usage: test_header_size.py -c <input_yaml>
 
