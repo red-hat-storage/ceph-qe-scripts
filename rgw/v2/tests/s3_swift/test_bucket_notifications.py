@@ -199,6 +199,7 @@ def test_exec(config, ssh_con):
                 # create topic with endpoint
                 if config.test_ops.get("create_topic", False):
                     endpoint = config.test_ops.get("endpoint")
+                    # Polarion CEPH-83574065, CEPH-83574063, CEPH-83574062, CEPH-83574061
                     ack_type = config.test_ops.get("ack_type")
                     topic_id = str(uuid.uuid4().hex[:16])
                     persistent = False
@@ -489,6 +490,7 @@ def test_exec(config, ssh_con):
                         raise EventRecordDataError(
                             "Event record is empty! notification is not seen"
                         )
+                # Polarion CEPH-83575035, CEPH-83575036, CEPH-83575034
                 # put empty bucket notification to remove existing configuration
                 if config.test_ops.get("put_empty_bucket_notification", False):
                     notification.put_empty_bucket_notification(

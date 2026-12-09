@@ -1,5 +1,6 @@
 """
 test_swift_bulk_delete - Test swift bulk delete operation on cluster
+Polarion ID: CEPH-9753, CEPH-9754
 
 Usage: test_swift_bulk_delete.py -c <input_yaml>
 

@@ -1,0 +1,7 @@
+# script: test_anonymous_user_cache.py
+# Polarion ID: CEPH-83573607
+config:
+  user_count: 1
+  objects_count: 3
+  test_ops:
+    create_bucket: true

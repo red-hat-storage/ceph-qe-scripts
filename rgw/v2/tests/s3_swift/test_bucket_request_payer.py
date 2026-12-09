@@ -1,4 +1,5 @@
 """test_bucket_request_payer.py - Test requester pays buckets.
+Polarion ID: CEPH-10344, CEPH-10347, CEPH-10350
 
 Usage: test_bucket_request_payer.py -c <input_yaml>
 
