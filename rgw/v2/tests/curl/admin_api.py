@@ -14,6 +14,8 @@ from urllib.parse import quote
 
 import v2.utils.utils as utils
 from v2.lib.exceptions import TestExecError
+from v2.tests.rest.reusable import *  # noqa: F401,F403
+from v2.tests.rest.reusable import __all__  # noqa: F401
 
 log = logging.getLogger()
 
@@ -836,5 +838,3 @@ def delete_user(uid):
         log.info(f"Cleaned up user: {uid}")
     except Exception as e:
         log.warning(f"Failed to cleanup {uid}: {e}")
-from v2.tests.rest.reusable import *  # noqa: F401,F403
-from v2.tests.rest.reusable import __all__  # noqa: F401
