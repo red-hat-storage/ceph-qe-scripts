@@ -17,7 +17,9 @@ Operation:
     3. Set both rgw_max_chunk_size and rgw_get_obj_max_req_size to 16777216
        and restart RGW. Upload, copy, and compare again.
     4. Export AWS_REQUEST_CHECKSUM_CALCULATION=when_required for every run.
-    5. Set any option this test changed back to 4194304 and restart RGW.
+    5. For steps 2 and 3, set the options at client.rgw only (not per daemon).
+       After each of those steps, set both options back to 4194304 at
+       client.rgw and restart RGW.
 
     Pass:
         Each scenario prints PASS when md5(src.bin), the copy-object ETag,
@@ -54,6 +56,7 @@ TEST_DATA_PATH = None
 CHECKSUM_ENV = "AWS_REQUEST_CHECKSUM_CALCULATION"
 CHUNK_CONFIG_KEY = "rgw_max_chunk_size"
 REQ_SIZE_KEY = "rgw_get_obj_max_req_size"
+RGW_CONFIG_SECTION = "client.rgw"
 DEFAULT_CHUNK_SIZE = 4194304
 DEFAULT_REQ_SIZE = 4194304
 
@@ -89,83 +92,55 @@ def _rgw_daemon_names():
     return names
 
 
-def _set_rgw_option(key, value, sections):
-    """
-    Set key on client.rgw and on any daemon that still has another value.
-    Record each section this call changes.
-    """
-    _apply_rgw_option("client.rgw", key, value, sections)
-    for daemon in _rgw_daemon_names():
-        who = f"client.{daemon}"
-        effective = _config_get(who, key)
-        if effective != str(value):
-            log.info(f"{who} {key} is {effective}; setting {value}")
-            _apply_rgw_option(who, key, value, sections)
-            effective = _config_get(who, key)
-            if effective != str(value):
-                raise TestExecError(f"{who} {key} is {effective} after config set")
-    log.info(f"{key} set to {value} on {sections}")
-
-
-def _apply_rgw_option(section, key, value, sections):
-    """Set one RGW option when it differs, and record the section."""
-    current = _config_get(section, key)
-    if current == str(value):
-        log.info(f"{section} {key} is already {value}")
-        return
-    out = utils.exec_shell_cmd(f"ceph config set {section} {key} {value}")
+def _set_rgw_option(key, value):
+    """Set key at the client.rgw level only."""
+    out = utils.exec_shell_cmd(f"ceph config set {RGW_CONFIG_SECTION} {key} {value}")
     if out is False:
-        raise TestExecError(f"failed to set {key}={value} on {section}")
-    if section not in sections:
-        sections.append(section)
+        raise TestExecError(f"failed to set {key}={value} on {RGW_CONFIG_SECTION}")
+    effective = _config_get(RGW_CONFIG_SECTION, key)
+    if effective != str(value):
+        raise TestExecError(
+            f"{RGW_CONFIG_SECTION} {key} is {effective} after config set"
+        )
+    log.info(f"{RGW_CONFIG_SECTION} {key} set to {value}")
 
 
-def _reset_rgw_option(key, sections, default_size):
+def _reset_rgw_options():
     """
-    Set key back to default_size on sections this test changed, and on any
-    daemon that still shows another value. Does not restart RGW or raise.
+    Set rgw_max_chunk_size and rgw_get_obj_max_req_size at client.rgw back to
+    their defaults and restart RGW. Does not raise; returns True on success.
     """
     ok = True
-    for section in sections:
-        log.info(f"resetting {section} {key} to {default_size}")
+    for key, default in (
+        (CHUNK_CONFIG_KEY, DEFAULT_CHUNK_SIZE),
+        (REQ_SIZE_KEY, DEFAULT_REQ_SIZE),
+    ):
+        log.info(f"resetting {RGW_CONFIG_SECTION} {key} to {default}")
         if (
-            utils.exec_shell_cmd(f"ceph config set {section} {key} {int(default_size)}")
+            utils.exec_shell_cmd(
+                f"ceph config set {RGW_CONFIG_SECTION} {key} {default}"
+            )
             is False
         ):
-            log.error(f"failed to reset {key} on {section}")
+            log.error(f"failed to reset {key} on {RGW_CONFIG_SECTION}")
             ok = False
     try:
-        daemons = _rgw_daemon_names()
+        _restart_rgw()
     except Exception:
-        log.error(f"failed to list RGW daemons while resetting {key}")
+        log.error("RGW restart after resetting RGW config failed")
         log.error(traceback.format_exc())
-        return False
-    for daemon in daemons:
-        who = f"client.{daemon}"
-        try:
-            effective = int(_config_get(who, key))
-        except Exception:
-            log.error(f"failed to read {key} for {who}")
-            log.error(traceback.format_exc())
-            ok = False
-            continue
-        if effective == int(default_size):
-            log.info(f"{who} {key} is {default_size}")
-            continue
-        log.info(f"{who} {key} is {effective}; setting {default_size}")
-        if (
-            utils.exec_shell_cmd(f"ceph config set {who} {key} {int(default_size)}")
-            is False
-        ):
-            log.error(f"failed to reset {key} on {who}")
-            ok = False
+        ok = False
     return ok
 
 
-def _restart_rgw(ssh_con):
-    """Restart every RGW service and wait until the daemons are running."""
+def _restart_rgw():
+    """
+    Restart every RGW service and wait until the daemons are running.
+    The ceph CLI runs locally, like every other ceph command in this test. The
+    --rgw-node host has no ceph CLI, so ssh_con must not be used here.
+    """
     log.info("Restarting RGW services")
-    utils.restart_rgw(restart_all=True, ssh_con=ssh_con)
+    utils.restart_rgw(restart_all=True)
     if not utils.rgw_daemons_status():
         raise TestExecError("RGW daemons are not running after restart")
 
@@ -496,7 +471,6 @@ def test_exec(config, ssh_con):
     if object_size <= 0:
         raise TestExecError("object_size must be positive")
 
-    changed = {CHUNK_CONFIG_KEY: [], REQ_SIZE_KEY: []}
     users = []
     results = []
     restore_ok = True
@@ -509,6 +483,7 @@ def test_exec(config, ssh_con):
 
         for index, scenario in enumerate(scenarios, start=1):
             label = f"scenario {index}"
+            config_modified = False
             try:
                 chunk_size = int(scenario["rgw_max_chunk_size"])
                 req_size = int(scenario["rgw_get_obj_max_req_size"])
@@ -521,11 +496,10 @@ def test_exec(config, ssh_con):
                         "must be positive"
                     )
                 if modify_config:
-                    _set_rgw_option(
-                        CHUNK_CONFIG_KEY, chunk_size, changed[CHUNK_CONFIG_KEY]
-                    )
-                    _set_rgw_option(REQ_SIZE_KEY, req_size, changed[REQ_SIZE_KEY])
-                    _restart_rgw(ssh_con)
+                    config_modified = True
+                    _set_rgw_option(CHUNK_CONFIG_KEY, chunk_size)
+                    _set_rgw_option(REQ_SIZE_KEY, req_size)
+                    _restart_rgw()
                 else:
                     log.info(
                         "not modifying rgw_max_chunk_size or "
@@ -570,8 +544,12 @@ def test_exec(config, ssh_con):
                 results.append((label, "FAIL"))
                 log.info(f"RESULT {label}: FAIL")
                 continue
-            results.append((label, "PASS"))
-            log.info(f"RESULT {label}: PASS")
+            else:
+                results.append((label, "PASS"))
+                log.info(f"RESULT {label}: PASS")
+            finally:
+                if config_modified:
+                    restore_ok = _reset_rgw_options() and restore_ok
     finally:
         if previous_checksum is None:
             os.environ.pop(CHECKSUM_ENV, None)
@@ -584,20 +562,6 @@ def test_exec(config, ssh_con):
                 except Exception:
                     log.error(f"failed to remove user {user.get('user_id')}")
                     log.error(traceback.format_exc())
-        chunk_ok = _reset_rgw_option(
-            CHUNK_CONFIG_KEY, changed[CHUNK_CONFIG_KEY], DEFAULT_CHUNK_SIZE
-        )
-        req_ok = _reset_rgw_option(
-            REQ_SIZE_KEY, changed[REQ_SIZE_KEY], DEFAULT_REQ_SIZE
-        )
-        restart_ok = True
-        try:
-            _restart_rgw(ssh_con)
-        except Exception:
-            log.error("RGW restart after resetting RGW config failed")
-            log.error(traceback.format_exc())
-            restart_ok = False
-        restore_ok = chunk_ok and req_ok and restart_ok
     final = _log_scenario_results(results)
     if final != "PASS":
         failed = [label for label, status in results if status != "PASS"]
