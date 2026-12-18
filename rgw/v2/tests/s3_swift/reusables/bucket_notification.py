@@ -477,6 +477,7 @@ def verify_event_record(
                 )
 
             log.info("verify object attributes")
+            # Polarion CEPH-83574085, CEPH-83574695
             # verify object size attribute
             size = event_record_json["Records"][0]["s3"]["object"]["size"]
             # verify object size is not 0, for the object. BZ:https://bugzilla.redhat.com/show_bug.cgi?id=1960648

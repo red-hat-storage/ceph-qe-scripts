@@ -1,5 +1,6 @@
 """
 test_gc_with_resharding.py - Test resharding and gc operations on bucket
+Polarion ID: CEPH-83574873
 Usage: test_gc_with_resharding.py -c <input_yaml>
 <input_yaml>
     Note: any one of these yamls can be used

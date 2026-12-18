@@ -1,5 +1,6 @@
 """
 test_acls.py - Test ACL operations with READ and WRITE permissions
+Polarion ID: CEPH-14239, CEPH-10486
 
 Usage: test_acls.py -c <input_yaml>
 

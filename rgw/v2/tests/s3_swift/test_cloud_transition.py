@@ -170,6 +170,7 @@ def test_exec(config, ssh_con):
         else:
             raise TestExecError("Bucket is not empty, head objects retained")
 
+    # Polarion CEPH-83575276, CEPH-83575278, CEPH-83575282
     if config.etag_verification is True:
         log.info("Verifying ETags before and after transition")
         cloud_dict = reusable.get_object_list_etag(remote_bucket, s3_client_remote)

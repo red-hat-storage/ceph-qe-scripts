@@ -1,3 +1,5 @@
+# script: test_gc_with_resharding.py
+# Polarion ID: CEPH-83574873
 config:
      user_count: 1
      bucket_count: 30

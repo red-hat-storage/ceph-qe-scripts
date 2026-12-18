@@ -1,5 +1,6 @@
 """
 test_swift_basic_ops - Test swift operation on cluster
+Polarion ID: CEPH-9718, CEPH-9721, CEPH-9720
 
 Usage: test_swift_basic_ops.py -c <input_yaml>
 
