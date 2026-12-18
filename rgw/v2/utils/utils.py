@@ -175,15 +175,21 @@ def remote_exec_shell_cmd(ssh, cmd, return_output=False):
         stdin, stdout, stderr = ssh.exec_command(cmd)
         cmd_output = stdout.read().decode()
         cmd_error = stderr.read().decode()
+        # Prefer the remote exit status. Ceph commands often print non-fatal
+        # warnings on stderr (e.g. crimson experimental-feature notices) even
+        # when the operation succeeds (return code 0).
+        exit_status = stdout.channel.recv_exit_status()
         log.info(cmd_output)
-        if len(cmd_error) == 0:
+        if cmd_error:
+            if exit_status == 0:
+                log.warning(cmd_error)
+            else:
+                log.error(cmd_error)
+        if exit_status == 0:
             if return_output:
                 return cmd_output
-            else:
-                return True
-        else:
-            log.error(cmd_error)
-            return False
+            return True
+        return False
     except Exception as e:
         log.error("cmd execution failed on remote machine")
         log.error(e)
