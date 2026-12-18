@@ -1,8 +1,8 @@
 """
-admin_api.py - Admin API functions for multisite S3 credential operations
+Backward-compatible AdminOps API surface.
 
-This module provides reusable functions for testing S3 credential replication
-in multisite RGW setups using Admin API with AWS Signature authentication.
+Implementation lives in ``v2.tests.rest.reusable``. Prefer importing
+from ``v2.tests.rest import reusable`` in new tests.
 """
 
 import json
@@ -836,3 +836,5 @@ def delete_user(uid):
         log.info(f"Cleaned up user: {uid}")
     except Exception as e:
         log.warning(f"Failed to cleanup {uid}: {e}")
+from v2.tests.rest.reusable import *  # noqa: F401,F403
+from v2.tests.rest.reusable import __all__  # noqa: F401
