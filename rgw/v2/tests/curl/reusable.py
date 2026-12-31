@@ -334,20 +334,32 @@ def upload_object(
         headers["Content-Length"] = config.obj_size
     headers.update(extra_headers)
     if request_options:
+        # Browser-like CORS preflight on the (possibly ACL-signed) presigned URL.
+        # Do not send PUT body, Content-Length, or x-amz-acl — browsers omit those
+        # on OPTIONS (BZ 2299642 / tracker 64308).
         log.info("testing requests.options before the actual put request")
-        headers_options = headers.copy()
-        headers_options["Access-Control-Request-Method"] = "PUT"
+        origin = None
+        acr_headers = []
+        for key, val in extra_headers.items():
+            if key.lower() == "origin":
+                origin = val
+            else:
+                acr_headers.append(key.lower())
+        headers_options = {"Access-Control-Request-Method": "PUT"}
+        if origin:
+            headers_options["Origin"] = origin
+        if acr_headers:
+            headers_options["Access-Control-Request-Headers"] = ",".join(acr_headers)
         command = curl_auth.command(
             http_method="OPTIONS",
             headers=headers_options,
-            input_file=s3_object_path,
-            # url_suffix=f"{bucket_name}/{s3_object_name}",
+            url_suffix=(None if presigned_url else f"{bucket_name}/{s3_object_name}"),
             presigned_url=presigned_url,
         )
         upload_object_status = utils.exec_shell_cmd(command)
         if upload_object_status is False:
             raise TestExecError("requests.options failed for PUT")
-        log.info(f"object {s3_object_name} uploaded")
+        log.info("OPTIONS preflight for PUT succeeded")
     command = curl_auth.command(
         http_method="PUT",
         headers=headers,

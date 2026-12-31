@@ -1,0 +1,34 @@
+# script: test_rest_bucket_ops.py
+# Declares S3 REST bucket ops; handlers call v2.tests.rest.reusable
+# Mirrors bucket APIs covered by boto (s3_swift), aws CLI, and s3cmd.
+config:
+  user_remove: true
+  test_ops:
+    create_bucket: true
+    create_bucket_with_location: true
+    head_bucket: true
+    list_buckets: true
+    list_objects: true
+    list_objects_v2: true
+    list_object_versions: true
+    list_multipart_uploads: true
+    get_bucket_location: true
+    get_bucket_acl: true
+    put_bucket_acl: true
+    put_bucket_acl_canned: true
+    put_get_delete_bucket_policy: true
+    put_get_bucket_versioning: true
+    put_get_delete_bucket_cors: true
+    put_get_delete_bucket_lifecycle: true
+    put_get_delete_bucket_tagging: true
+    put_get_delete_bucket_website: true
+    put_get_delete_bucket_encryption: true
+    put_get_delete_bucket_logging: true
+    put_get_delete_bucket_notification: true
+    put_get_object_lock_configuration: true
+    put_get_bucket_request_payment: true
+    put_get_delete_public_access_block: true
+    get_bucket_accelerate: true
+    get_delete_bucket_replication: true
+    delete_bucket: true
+    delete_bucket_not_empty: true

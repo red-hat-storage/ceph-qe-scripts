@@ -1,0 +1,24 @@
+# script: test_admin_api_bucket_ops.py
+# Declares AdminOps REST bucket ops; handlers call v2.tests.rest.reusable
+config:
+  user_remove: true
+  test_ops:
+    get_bucket_info: true
+    list_buckets_for_uid: true
+    list_buckets_pagination: true
+    get_bucket_info_with_stats: true
+    check_bucket_index: true
+    check_bucket_index_fix: true
+    remove_bucket_empty: true
+    remove_bucket_purge_objects: true
+    remove_bucket_bypass_gc: true
+    remove_bucket_not_empty: true
+    unlink_bucket: true
+    link_bucket: true
+    get_bucket_policy: true
+    set_individual_bucket_quota: true
+    get_bucket_quota_via_user: true
+    set_bucket_quota_via_user: true
+    get_bucket_ratelimit: true
+    set_bucket_ratelimit: true
+    remove_tenant_bucket: true

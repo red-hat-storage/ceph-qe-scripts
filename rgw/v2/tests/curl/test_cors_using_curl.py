@@ -93,6 +93,8 @@ def test_exec(config, ssh_con):
                 s3_object_path = os.path.join(TEST_DATA_PATH, s3_object_name)
                 log.info(f"s3 object path: {s3_object_path}")
                 if config.test_ops.get("cors_presigned_put_url", False):
+                    # BZ 2299642: ACL must be in Params so x-amz-acl is signed;
+                    # OPTIONS then omits that header (browser preflight).
                     object_acl = config.test_ops["object_acl"]
                     presigned_url_for_put = s3_reusable.generate_presigned_url(
                         rgw_s3_client=rgw_s3_client,
@@ -101,6 +103,7 @@ def test_exec(config, ssh_con):
                         params={
                             "Bucket": bucket_name,
                             "Key": "test",
+                            "ACL": object_acl,
                         },
                     )
                     curl_reusable.upload_object(

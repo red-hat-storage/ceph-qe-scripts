@@ -1,13 +1,16 @@
 """
 v2.tests.rest.reusable - Reusable RGW AdminOps REST helpers (SigV2).
 
-Sibling of v2.tests.curl. All AdminOps user/account/quota/key/subuser helpers
-live here. Tests should call these based on YAML config; do not embed raw
-AdminOps curl in test scripts.
+Sibling of v2.tests.curl. AdminOps user/account/quota helpers and S3 REST
+bucket helpers live here. Tests should call these based on YAML config; do not
+embed raw curl in test scripts.
 """
 
+import base64
+import hashlib
 import json
 import logging
+import os
 import random
 import re
 import string
@@ -18,6 +21,45 @@ import v2.utils.utils as utils
 from v2.lib.exceptions import TestExecError
 
 log = logging.getLogger()
+
+# Sentinel so helpers can distinguish "use default expect codes" from
+# explicit expect_status=None (do not enforce HTTP status).
+_EXPECT_UNSET = object()
+
+# RGW SigV2 CanonicalizedResource subresources (src/rgw/rgw_auth_s3.cc).
+# Query names not in this set must stay in the URL but must not be signed.
+SIGV2_SIGNED_SUBRESOURCES = frozenset(
+    {
+        "acl",
+        "cors",
+        "delete",
+        "encryption",
+        "lifecycle",
+        "location",
+        "logging",
+        "notification",
+        "partNumber",
+        "policy",
+        "policyStatus",
+        "publicAccessBlock",
+        "requestPayment",
+        "response-cache-control",
+        "response-content-disposition",
+        "response-content-encoding",
+        "response-content-language",
+        "response-content-type",
+        "response-expires",
+        "tagging",
+        "torrent",
+        "uploadId",
+        "uploads",
+        "versionId",
+        "versioning",
+        "versions",
+        "website",
+        "object-lock",
+    }
+)
 
 __all__ = [
     "generate_random_string",
@@ -40,9 +82,70 @@ __all__ = [
     "remove_user_capabilities",
     "verify_user_capabilities",
     "create_bucket_s3",
+    "put_object_s3",
+    "s3_rest_request",
+    "s3_create_bucket",
+    "s3_create_bucket_with_location",
+    "s3_delete_bucket",
+    "s3_head_bucket",
+    "s3_list_buckets",
+    "s3_list_objects",
+    "s3_list_objects_v2",
+    "s3_get_bucket_location",
+    "s3_get_bucket_acl",
+    "s3_put_bucket_acl",
+    "s3_put_bucket_acl_canned",
+    "s3_get_bucket_policy",
+    "s3_put_bucket_policy",
+    "s3_delete_bucket_policy",
+    "s3_get_bucket_versioning",
+    "s3_put_bucket_versioning",
+    "s3_get_bucket_cors",
+    "s3_put_bucket_cors",
+    "s3_delete_bucket_cors",
+    "s3_get_bucket_lifecycle",
+    "s3_put_bucket_lifecycle",
+    "s3_delete_bucket_lifecycle",
+    "s3_get_bucket_tagging",
+    "s3_put_bucket_tagging",
+    "s3_delete_bucket_tagging",
+    "s3_get_bucket_website",
+    "s3_put_bucket_website",
+    "s3_delete_bucket_website",
+    "s3_list_object_versions",
+    "s3_list_multipart_uploads",
+    "s3_get_bucket_encryption",
+    "s3_put_bucket_encryption",
+    "s3_delete_bucket_encryption",
+    "s3_get_bucket_logging",
+    "s3_put_bucket_logging",
+    "s3_delete_bucket_logging",
+    "s3_get_bucket_notification",
+    "s3_put_bucket_notification",
+    "s3_delete_bucket_notification",
+    "s3_create_bucket_object_lock",
+    "s3_get_object_lock_configuration",
+    "s3_put_object_lock_configuration",
+    "s3_get_bucket_request_payment",
+    "s3_put_bucket_request_payment",
+    "s3_get_public_access_block",
+    "s3_put_public_access_block",
+    "s3_delete_public_access_block",
+    "s3_get_bucket_accelerate",
+    "s3_get_bucket_replication",
+    "s3_put_bucket_replication",
+    "s3_delete_bucket_replication",
     "delete_bucket_admin_api",
+    "remove_bucket_admin_api",
     "list_buckets_s3",
     "verify_bucket_exists",
+    "get_bucket_info",
+    "check_bucket_index",
+    "unlink_bucket",
+    "link_bucket",
+    "get_bucket_policy",
+    "get_bucket_ratelimit",
+    "set_bucket_ratelimit",
     "list_users",
     "resolve_tenanted_uid",
     "create_tenant_user",
@@ -170,6 +273,9 @@ def build_query_params(base_params=None, **options):
         "purge-keys",
         "purge-objects",
         "gen-subuser",
+        "index",
+        "policy",
+        "bypass-gc",
     }
     parts = []
     for name, value in params.items():
@@ -216,12 +322,24 @@ def admin_api_call(
     ct_header = f'-H "Content-Type: {content_type}"' if content_type else ""
     data_param = f"-d '{data}'" if data else ""
     admin_path = f"/admin/{resource}"
+    # AdminOps shares S3 SigV2 verification. Bare flags that are also S3 signed
+    # subresources (notably "policy") get appended to CanonicalizedResource, so
+    # the client must sign them too — otherwise get_bucket_policy returns
+    # SignatureDoesNotMatch while sibling /admin/bucket calls succeed.
+    if params:
+        for flag in sorted(SIGV2_SIGNED_SUBRESOURCES):
+            if re.search(rf"(?:^|[?&]){re.escape(flag)}(?:&|=|$)", params):
+                admin_path = (
+                    f"{admin_path}?{flag}"
+                    if "?" not in admin_path
+                    else (f"{admin_path}&{flag}")
+                )
 
     cmd = f"""
 DATE=$(date -R -u)
 STRING_TO_SIGN="{method}\\n\\n{content_type}\\n$DATE\\n{admin_path}"
 SIGNATURE=$(echo -en "$STRING_TO_SIGN" | openssl sha1 -hmac {admin_secret} -binary | base64)
-curl -s -X {method} {ct_header} -H "Date: $DATE" -H "Authorization: AWS {admin_key}:$SIGNATURE" -H "Host: {host}" {data_param} "{endpoint}{admin_path}{params}"
+curl -s -X {method} {ct_header} -H "Date: $DATE" -H "Authorization: AWS {admin_key}:$SIGNATURE" -H "Host: {host}" {data_param} "{endpoint}/admin/{resource}{params}"
 """
     return utils.exec_shell_cmd(cmd)
 
@@ -1203,24 +1321,1012 @@ curl -s -o /tmp/rgw_bkt_create_body -w "%{{http_code}}" -X PUT \\
     return True
 
 
-def delete_bucket_admin_api(
-    endpoint, admin_key, admin_secret, bucket_name, site_name=""
+def put_object_s3(
+    endpoint, access_key, secret_key, bucket_name, object_key, body="x", site_name=""
+):
+    """Put a small object via SigV1 curl (no aws CLI required)."""
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(f"Putting object s3://{bucket_name}/{object_key}{site_info}")
+    code, resp_body = s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}/{object_key}",
+        body=body,
+    )
+    log.info(f"Put object HTTP {code} body={resp_body!r}")
+    if str(code).strip() not in ("200", "201", "204"):
+        raise TestExecError(
+            f"Failed to put object '{object_key}' in '{bucket_name}'{site_info}: "
+            f"HTTP {code} body={resp_body!r}"
+        )
+    return True
+
+
+def s3_rest_request(
+    method,
+    endpoint,
+    access_key,
+    secret_key,
+    resource_path,
+    query="",
+    params=None,
+    body="",
+    content_type="",
+    extra_headers=None,
+    expect_status=None,
+    content_md5=False,
 ):
     """
-    Delete bucket using Admin API
+    Signed S3 REST request (SigV1) via curl. Returns (http_status, body).
 
-    Args:
-        endpoint: RGW endpoint URL
-        admin_key: Admin access key
-        admin_secret: Admin secret key
-        bucket_name: Bucket name to delete
-        site_name: Site name for logging (optional)
+    resource_path: canonical path starting with '/', e.g. '/' or '/bucket' or
+    '/bucket/key'. query: subresource without '?', e.g. 'acl' or 'versioning'.
+    Only names in SIGV2_SIGNED_SUBRESOURCES are included in CanonicalizedResource
+    (e.g. 'replication' stays in the URL but is not signed). params: optional
+    dict of unsigned query args (e.g. list-type=2 for ListObjectsV2).
+    content_md5: when True and body is set, send Content-MD5 and include it in
+    the SigV2 string-to-sign (required by AWS/RGW for PutBucketEncryption).
+    """
+    host = endpoint.split("//", 1)[1]
+    # Quote secret for shell hmac (special chars).
+    safe_secret = str(secret_key).replace("'", "'\"'\"'")
+    safe_ak = str(access_key).replace("'", "'\"'\"'")
+    body_str = "" if body is None else str(body)
+    safe_body = body_str.replace("'", "'\"'\"'")
+    qname = query.split("=", 1)[0] if query else ""
+    sign_query = bool(qname) and qname in SIGV2_SIGNED_SUBRESOURCES
+    url_parts = []
+    if query:
+        url_parts.append(query)
+    if params:
+        for pk, pv in params.items():
+            url_parts.append(f"{pk}={pv}")
+    url_q = ("?" + "&".join(url_parts)) if url_parts else ""
+    url = f"{endpoint}{resource_path}{url_q}"
+    # Keep Content-Type in the request identical to the SigV1 string-to-sign.
+    # curl -d defaults to application/x-www-form-urlencoded, which caused
+    # SignatureDoesNotMatch when the signature used an empty Content-Type.
+    ct = content_type or ""
+    if body_str and not ct:
+        ct = "application/octet-stream"
+    # Always send Content-Type explicitly (empty clears curl -d default).
+    ct_header = f'-H "Content-Type: {ct}"'
+    if body_str:
+        data_arg = f"--data-binary '{safe_body}'"
+    elif method.upper() in ("PUT", "POST"):
+        # Empty-body PutBucketAcl (x-amz-acl) etc. need Content-Length: 0
+        # or RGW returns MissingContentLength (HTTP 411).
+        data_arg = '-H "Content-Length: 0"'
+    else:
+        data_arg = ""
+    md5_b64 = ""
+    md5_header = ""
+    if content_md5 and body_str:
+        md5_b64 = base64.b64encode(
+            hashlib.md5(body_str.encode("utf-8"), usedforsecurity=False).digest()
+        ).decode("ascii")
+        md5_header = f'-H "Content-MD5: {md5_b64}"'
+    # CanonicalizedAmzHeaders: lowercase, sorted, each "name:value\n"
+    amz_canon = ""
+    extra = ""
+    if extra_headers:
+        amz_items = []
+        for hk, hv in extra_headers.items():
+            extra += f' -H "{hk}: {hv}"'
+            if hk.lower().startswith("x-amz-"):
+                amz_items.append((hk.lower(), str(hv).strip()))
+        for name, value in sorted(amz_items):
+            amz_canon += f"{name}:{value}\\n"
+    tmp = f"/tmp/rgw_s3_rest_{os.getpid()}"
+
+    def _run(canon_resource):
+        cmd = f"""
+DATE=$(date -R -u)
+STRING_TO_SIGN="{method}\\n{md5_b64}\\n{ct}\\n$DATE\\n{amz_canon}{canon_resource}"
+SIGNATURE=$(echo -en "$STRING_TO_SIGN" | openssl sha1 -hmac '{safe_secret}' -binary | base64)
+curl -s -o {tmp}_body -w "%{{http_code}}" -X {method} {ct_header} {md5_header} {extra} \\
+  -H "Date: $DATE" -H "Authorization: AWS {safe_ak}:$SIGNATURE" \\
+  -H "Host: {host}" {data_arg} "{url}"
+"""
+        code = utils.exec_shell_cmd(cmd)
+        resp = utils.exec_shell_cmd(f"cat {tmp}_body 2>/dev/null || true")
+        st = str(code).strip() if code is not False else "000"
+        return st, resp
+
+    canon = f"{resource_path}?{query}" if sign_query else resource_path
+    status, resp_body = _run(canon)
+    # Some builds omit newer subresources (encryption/object-lock) from the
+    # signed list; signing them then yields SignatureDoesNotMatch. Retry once
+    # without the subresource in CanonicalizedResource (URL unchanged).
+    if (
+        sign_query
+        and status == "403"
+        and resp_body
+        and "SignatureDoesNotMatch" in resp_body
+    ):
+        status2, body2 = _run(resource_path)
+        if status2 != "403" or "SignatureDoesNotMatch" not in (body2 or ""):
+            log.info(
+                f"S3 REST {method} {resource_path}{url_q}: retry without "
+                f"signed ?{qname} -> HTTP {status2}"
+            )
+            status, resp_body = status2, body2
+    log.info(f"S3 REST {method} {resource_path}{url_q} -> HTTP {status}")
+    if expect_status is not None:
+        allowed = (
+            {str(expect_status)}
+            if not isinstance(expect_status, (list, tuple, set))
+            else {str(s) for s in expect_status}
+        )
+        if status not in allowed:
+            raise TestExecError(
+                f"S3 REST {method} {resource_path}{url_q}: "
+                f"expected HTTP {sorted(allowed)}, got {status} body={resp_body!r}"
+            )
+    return status, resp_body
+
+
+def s3_create_bucket(endpoint, access_key, secret_key, bucket_name, expect_status=None):
+    """S3 REST CreateBucket: PUT /{bucket}."""
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        expect_status=expect_status or ("200", "201", "204"),
+    )
+
+
+def s3_create_bucket_with_location(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    location_constraint,
+    expect_status=None,
+):
+    """S3 REST CreateBucket with LocationConstraint (boto/aws parity)."""
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<CreateBucketConfiguration "
+        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<LocationConstraint>{location_constraint}</LocationConstraint>"
+        "</CreateBucketConfiguration>"
+    )
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        body=body,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "201", "204"),
+    )
+
+
+def s3_delete_bucket(
+    endpoint, access_key, secret_key, bucket_name, expect_status=_EXPECT_UNSET
+):
+    """S3 REST DeleteBucket: DELETE /{bucket}.
+
+    Pass expect_status=None to skip HTTP status enforcement (e.g. expect 409
+    BucketNotEmpty). Omitting expect_status keeps the default 200/204 check.
+    """
+    if expect_status is _EXPECT_UNSET:
+        expect_status = ("200", "204")
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        expect_status=expect_status,
+    )
+
+
+def s3_head_bucket(
+    endpoint, access_key, secret_key, bucket_name, expect_status=_EXPECT_UNSET
+):
+    """S3 REST HeadBucket: HEAD /{bucket}.
+
+    Pass expect_status=None to skip HTTP status enforcement (e.g. after delete).
+    """
+    if expect_status is _EXPECT_UNSET:
+        expect_status = ("200",)
+    return s3_rest_request(
+        "HEAD",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        expect_status=expect_status,
+    )
+
+
+def s3_list_buckets(endpoint, access_key, secret_key, expect_status=None):
+    """S3 REST ListBuckets: GET /."""
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        "/",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_list_objects(endpoint, access_key, secret_key, bucket_name, expect_status=None):
+    """S3 REST ListObjects: GET /{bucket}."""
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_list_objects_v2(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    """S3 REST ListObjectsV2: GET /{bucket}?list-type=2 (list-type not signed)."""
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        params={"list-type": "2"},
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_get_bucket_location(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    """S3 REST GetBucketLocation: GET /{bucket}?location."""
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="location",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_get_bucket_acl(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="acl",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_put_bucket_acl(
+    endpoint, access_key, secret_key, bucket_name, acl_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="acl",
+        body=acl_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_put_bucket_acl_canned(
+    endpoint, access_key, secret_key, bucket_name, acl="private", expect_status=None
+):
+    """S3 REST PutBucketAcl via x-amz-acl (aws CLI --acl / s3cmd setacl parity)."""
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="acl",
+        extra_headers={"x-amz-acl": acl},
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_policy(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="policy",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_policy(
+    endpoint, access_key, secret_key, bucket_name, policy_json, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="policy",
+        body=policy_json,
+        content_type="application/json",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_policy(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="policy",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_versioning(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="versioning",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_put_bucket_versioning(
+    endpoint, access_key, secret_key, bucket_name, status="Enabled", expect_status=None
+):
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<VersioningConfiguration "
+        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<Status>{status}</Status>"
+        "</VersioningConfiguration>"
+    )
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="versioning",
+        body=body,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_cors(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="cors",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_cors(
+    endpoint, access_key, secret_key, bucket_name, cors_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="cors",
+        body=cors_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_cors(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="cors",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_lifecycle(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="lifecycle",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_lifecycle(
+    endpoint, access_key, secret_key, bucket_name, lifecycle_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="lifecycle",
+        body=lifecycle_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_lifecycle(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="lifecycle",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_tagging(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="tagging",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_tagging(
+    endpoint, access_key, secret_key, bucket_name, tagging_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="tagging",
+        body=tagging_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_tagging(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="tagging",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_website(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="website",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_website(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    website_xml,
+    expect_status=_EXPECT_UNSET,
+):
+    if expect_status is _EXPECT_UNSET:
+        expect_status = ("200", "204")
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="website",
+        body=website_xml,
+        content_type="application/xml",
+        expect_status=expect_status,
+    )
+
+
+def s3_delete_bucket_website(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="website",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_list_object_versions(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="versions",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_list_multipart_uploads(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="uploads",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_get_bucket_encryption(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="encryption",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_encryption(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    encryption_xml,
+    expect_status=_EXPECT_UNSET,
+):
+    if expect_status is _EXPECT_UNSET:
+        expect_status = ("200", "204")
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="encryption",
+        body=encryption_xml,
+        content_type="application/xml",
+        content_md5=True,
+        expect_status=expect_status,
+    )
+
+
+def s3_delete_bucket_encryption(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="encryption",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_logging(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="logging",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_put_bucket_logging(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    logging_xml,
+    expect_status=_EXPECT_UNSET,
+):
+    if expect_status is _EXPECT_UNSET:
+        expect_status = ("200", "204")
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="logging",
+        body=logging_xml,
+        content_type="application/xml",
+        expect_status=expect_status,
+    )
+
+
+def s3_delete_bucket_logging(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    # Empty logging config disables logging
+    empty = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<BucketLoggingStatus "
+        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/" />'
+    )
+    return s3_put_bucket_logging(
+        endpoint,
+        access_key,
+        secret_key,
+        bucket_name,
+        empty,
+        expect_status=expect_status,
+    )
+
+
+def s3_get_bucket_notification(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="notification",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_put_bucket_notification(
+    endpoint, access_key, secret_key, bucket_name, notification_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="notification",
+        body=notification_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_notification(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="notification",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_create_bucket_object_lock(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    """CreateBucket with object-lock enabled (x-amz-bucket-object-lock-enabled)."""
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        extra_headers={"x-amz-bucket-object-lock-enabled": "true"},
+        expect_status=expect_status or ("200", "201", "204"),
+    )
+
+
+def s3_get_object_lock_configuration(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="object-lock",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_object_lock_configuration(
+    endpoint, access_key, secret_key, bucket_name, lock_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="object-lock",
+        body=lock_xml,
+        content_type="application/xml",
+        content_md5=True,
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_request_payment(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="requestPayment",
+        expect_status=expect_status or ("200",),
+    )
+
+
+def s3_put_bucket_request_payment(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    payer="BucketOwner",
+    expect_status=None,
+):
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<RequestPaymentConfiguration "
+        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<Payer>{payer}</Payer>"
+        "</RequestPaymentConfiguration>"
+    )
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="requestPayment",
+        body=body,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_public_access_block(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="publicAccessBlock",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_public_access_block(
+    endpoint,
+    access_key,
+    secret_key,
+    bucket_name,
+    pab_xml=None,
+    expect_status=None,
+):
+    body = pab_xml or (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<PublicAccessBlockConfiguration "
+        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        "<BlockPublicAcls>true</BlockPublicAcls>"
+        "<IgnorePublicAcls>true</IgnorePublicAcls>"
+        "<BlockPublicPolicy>true</BlockPublicPolicy>"
+        "<RestrictPublicBuckets>true</RestrictPublicBuckets>"
+        "</PublicAccessBlockConfiguration>"
+    )
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="publicAccessBlock",
+        body=body,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_public_access_block(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="publicAccessBlock",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_get_bucket_accelerate(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    """S3 REST GetBucketAccelerateConfiguration: GET /{bucket}?accelerate."""
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="accelerate",
+        expect_status=expect_status,
+    )
+
+
+def s3_get_bucket_replication(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "GET",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="replication",
+        expect_status=expect_status,
+    )
+
+
+def s3_put_bucket_replication(
+    endpoint, access_key, secret_key, bucket_name, replication_xml, expect_status=None
+):
+    return s3_rest_request(
+        "PUT",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="replication",
+        body=replication_xml,
+        content_type="application/xml",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def s3_delete_bucket_replication(
+    endpoint, access_key, secret_key, bucket_name, expect_status=None
+):
+    return s3_rest_request(
+        "DELETE",
+        endpoint,
+        access_key,
+        secret_key,
+        f"/{bucket_name}",
+        query="replication",
+        expect_status=expect_status or ("200", "204"),
+    )
+
+
+def remove_bucket_admin_api(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket_name,
+    site_name="",
+    tenant=None,
+    purge_objects=False,
+    bypass_gc=False,
+    expect_error=None,
+):
+    """
+    Delete bucket via DELETE /admin/bucket.
+
+    expect_error: optional AdminOps Code string that must be returned
+    (e.g. BucketNotEmpty). When set, success without that code is a failure.
     """
     site_info = f" on {site_name} site" if site_name else ""
-    log.info(f"Deleting bucket '{bucket_name}'{site_info}")
-    params = build_query_params(
-        {"bucket": bucket_name, "purge-objects": True, "format": "json"}
+    log.info(
+        f"Removing bucket '{bucket_name}' purge={purge_objects} "
+        f"bypass_gc={bypass_gc}{site_info}"
     )
+    base = {"bucket": bucket_name, "format": "json"}
+    if tenant is not None:
+        base["tenant"] = tenant
+    if purge_objects:
+        base["purge-objects"] = True
+    if bypass_gc:
+        base["bypass-gc"] = True
+    params = build_query_params(base)
     response = admin_api_call(
         "DELETE",
         endpoint,
@@ -1231,17 +2337,346 @@ def delete_bucket_admin_api(
         "application/json",
         resource="bucket",
     )
-    log.info(f"Delete bucket response: {response}")
+    log.info(f"Remove bucket response: {response}")
+    parsed = None
     if response and isinstance(response, str) and response.strip():
         try:
-            parsed = parse_json_response(response, "delete bucket")
+            parsed = parse_json_response(response, "remove bucket")
         except TestExecError:
             parsed = None
-        if isinstance(parsed, dict) and parsed.get("Code"):
-            # NoSuchBucket after successful purge is acceptable.
-            if parsed.get("Code") not in ("NoSuchBucket", "NoSuchKey"):
-                _raise_if_admin_error(parsed, f"delete bucket '{bucket_name}'")
-    log.info(f"Bucket '{bucket_name}' deleted successfully{site_info}")
+
+    if expect_error:
+        code = parsed.get("Code") if isinstance(parsed, dict) else None
+        if code != expect_error:
+            raise TestExecError(
+                f"remove bucket '{bucket_name}' expected Code={expect_error!r}, "
+                f"got {parsed!r}"
+            )
+        log.info(f"Remove bucket got expected error {expect_error}")
+        return parsed
+
+    if isinstance(parsed, dict) and parsed.get("Code"):
+        if parsed.get("Code") not in ("NoSuchBucket", "NoSuchKey"):
+            _raise_if_admin_error(parsed, f"remove bucket '{bucket_name}'")
+    log.info(f"Bucket '{bucket_name}' removed successfully{site_info}")
+    return parsed
+
+
+def delete_bucket_admin_api(
+    endpoint, admin_key, admin_secret, bucket_name, site_name="", tenant=None
+):
+    """
+    Delete bucket using Admin API with purge-objects (backward-compatible).
+    """
+    return remove_bucket_admin_api(
+        endpoint,
+        admin_key,
+        admin_secret,
+        bucket_name,
+        site_name=site_name,
+        tenant=tenant,
+        purge_objects=True,
+    )
+
+
+def get_bucket_info(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket=None,
+    uid=None,
+    stats=False,
+    max_entries=None,
+    marker=None,
+    site_name="",
+    tenant=None,
+):
+    """
+    Get / list bucket info via GET /admin/bucket.
+
+    - bucket alone: info for that bucket
+    - uid alone: all buckets for the user
+    - max_entries / marker: pagination when listing
+    - stats=True: include bucket statistics
+    """
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(
+        f"Getting bucket info bucket={bucket!r} uid={uid!r} stats={stats}{site_info}"
+    )
+    resolved_uid = resolve_tenanted_uid(uid, tenant) if uid else None
+    base = {"format": "json"}
+    if bucket is not None:
+        base["bucket"] = bucket
+    if resolved_uid is not None:
+        base["uid"] = resolved_uid
+    if stats:
+        base["stats"] = True
+    if max_entries is not None:
+        base["max-entries"] = max_entries
+    if marker is not None:
+        base["marker"] = marker
+    if tenant is not None and bucket is not None and uid is None:
+        base["tenant"] = tenant
+    params = build_query_params(base)
+    response = admin_api_call(
+        "GET",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="bucket",
+    )
+    data = parse_json_response(response, "get bucket info")
+    _raise_if_admin_error(data, "get bucket info")
+    return data
+
+
+def check_bucket_index(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket_name,
+    check_objects=False,
+    fix=False,
+    site_name="",
+    tenant=None,
+):
+    """Check (and optionally fix) bucket index via GET /admin/bucket?index."""
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(
+        f"Checking bucket index '{bucket_name}' check_objects={check_objects} "
+        f"fix={fix}{site_info}"
+    )
+    base = {"bucket": bucket_name, "index": True, "format": "json"}
+    if tenant is not None:
+        base["tenant"] = tenant
+    if check_objects:
+        base["check-objects"] = True
+    if fix:
+        base["fix"] = True
+    params = build_query_params(base)
+    response = admin_api_call(
+        "GET",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="bucket",
+    )
+    log.info(f"check_bucket_index response: {response}")
+    if response and isinstance(response, str) and response.strip():
+        try:
+            parsed = parse_json_response(response, "check bucket index")
+        except TestExecError:
+            return response
+        if isinstance(parsed, dict):
+            _raise_if_admin_error(parsed, f"check bucket index '{bucket_name}'")
+            return parsed
+    return response
+
+
+def unlink_bucket(
+    endpoint, admin_key, admin_secret, bucket_name, uid, site_name="", tenant=None
+):
+    """Unlink bucket from user via POST /admin/bucket."""
+    resolved_uid = resolve_tenanted_uid(uid, tenant)
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(f"Unlinking bucket '{bucket_name}' from uid='{resolved_uid}'{site_info}")
+    base = {"bucket": bucket_name, "uid": resolved_uid, "format": "json"}
+    params = build_query_params(base)
+    response = admin_api_call(
+        "POST",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="bucket",
+    )
+    log.info(f"unlink_bucket response: {response}")
+    if response and isinstance(response, str) and response.strip():
+        try:
+            parsed = parse_json_response(response, "unlink bucket")
+        except TestExecError:
+            parsed = None
+        if isinstance(parsed, dict):
+            _raise_if_admin_error(parsed, f"unlink bucket '{bucket_name}'")
+            return parsed
+    return response
+
+
+def link_bucket(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket_name,
+    uid,
+    bucket_id=None,
+    site_name="",
+    tenant=None,
+):
+    """Link bucket to user via PUT /admin/bucket."""
+    resolved_uid = resolve_tenanted_uid(uid, tenant)
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(
+        f"Linking bucket '{bucket_name}' id={bucket_id!r} "
+        f"to uid='{resolved_uid}'{site_info}"
+    )
+    base = {"bucket": bucket_name, "uid": resolved_uid, "format": "json"}
+    if bucket_id is not None:
+        base["bucket-id"] = bucket_id
+    params = build_query_params(base)
+    response = admin_api_call(
+        "PUT",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="bucket",
+    )
+    log.info(f"link_bucket response: {response}")
+    if response and isinstance(response, str) and response.strip():
+        try:
+            parsed = parse_json_response(response, "link bucket")
+        except TestExecError:
+            parsed = None
+        if isinstance(parsed, dict):
+            _raise_if_admin_error(parsed, f"link bucket '{bucket_name}'")
+            return parsed
+    return response
+
+
+def get_bucket_policy(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket_name,
+    object_key=None,
+    site_name="",
+    tenant=None,
+):
+    """Read bucket/object policy via GET /admin/bucket?policy."""
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(
+        f"Getting policy for bucket '{bucket_name}' object={object_key!r}{site_info}"
+    )
+    base = {"bucket": bucket_name, "policy": True, "format": "json"}
+    if tenant is not None:
+        base["tenant"] = tenant
+    if object_key is not None:
+        base["object"] = object_key
+    params = build_query_params(base)
+    response = admin_api_call(
+        "GET",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="bucket",
+    )
+    log.info(f"get_bucket_policy response: {response}")
+    if not response or not isinstance(response, str) or not response.strip():
+        return response
+    try:
+        data = parse_json_response(response, "get bucket policy")
+    except TestExecError:
+        return response
+    _raise_if_admin_error(data, f"get bucket policy '{bucket_name}'")
+    return data
+
+
+def get_bucket_ratelimit(endpoint, admin_key, admin_secret, bucket_name, site_name=""):
+    """Get bucket rate limit via GET /admin/ratelimit?ratelimit-scope=bucket."""
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(f"Getting bucket ratelimit for '{bucket_name}'{site_info}")
+    params = build_query_params(
+        {
+            "bucket": bucket_name,
+            "ratelimit-scope": "bucket",
+            "format": "json",
+        }
+    )
+    response = admin_api_call(
+        "GET",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="ratelimit",
+    )
+    data = parse_json_response(response, "get bucket ratelimit")
+    _raise_if_admin_error(data, f"get bucket ratelimit '{bucket_name}'")
+    return data
+
+
+def set_bucket_ratelimit(
+    endpoint,
+    admin_key,
+    admin_secret,
+    bucket_name,
+    max_read_ops=None,
+    max_write_ops=None,
+    max_read_bytes=None,
+    max_write_bytes=None,
+    max_list_ops=None,
+    max_delete_ops=None,
+    enabled=True,
+    site_name="",
+):
+    """Set bucket rate limit via POST /admin/ratelimit?ratelimit-scope=bucket."""
+    site_info = f" on {site_name} site" if site_name else ""
+    log.info(f"Setting bucket ratelimit for '{bucket_name}'{site_info}")
+    base = {
+        "bucket": bucket_name,
+        "ratelimit-scope": "bucket",
+        "format": "json",
+    }
+    if max_read_ops is not None:
+        base["max-read-ops"] = max_read_ops
+    if max_write_ops is not None:
+        base["max-write-ops"] = max_write_ops
+    if max_read_bytes is not None:
+        base["max-read-bytes"] = max_read_bytes
+    if max_write_bytes is not None:
+        base["max-write-bytes"] = max_write_bytes
+    if max_list_ops is not None:
+        base["max-list-ops"] = max_list_ops
+    if max_delete_ops is not None:
+        base["max-delete-ops"] = max_delete_ops
+    if enabled is not None:
+        base["enabled"] = enabled
+    params = build_query_params(base)
+    response = admin_api_call(
+        "POST",
+        endpoint,
+        admin_key,
+        admin_secret,
+        params,
+        "",
+        "application/json",
+        resource="ratelimit",
+    )
+    log.info(f"set_bucket_ratelimit response: {response}")
+    if response and isinstance(response, str) and response.strip():
+        try:
+            parsed = parse_json_response(response, "set bucket ratelimit")
+        except TestExecError:
+            parsed = None
+        if isinstance(parsed, dict):
+            _raise_if_admin_error(parsed, f"set bucket ratelimit '{bucket_name}'")
+            return parsed
+    return response
 
 
 def list_buckets_s3(endpoint, access_key, secret_key):
