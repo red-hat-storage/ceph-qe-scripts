@@ -1,4 +1,5 @@
 """
+Polarion ID: CEPH-83573607
 This script will try to search for a parameter "uid+anonymous" from the log file.
 The ceph.conf has been set a parameter of debug rgw = 20.
 If the object have public-read permission, the rgw try to access metadata of anonymous user and try to cache every req.

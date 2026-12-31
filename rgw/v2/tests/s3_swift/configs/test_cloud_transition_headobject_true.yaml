@@ -1,5 +1,5 @@
 # script:test_cloud_transition.py
-# Polarion ID : CEPH-83575278
+# Polarion ID : CEPH-83575276, CEPH-83575282
 config:
   user_count: 1
   bucket_count: 1

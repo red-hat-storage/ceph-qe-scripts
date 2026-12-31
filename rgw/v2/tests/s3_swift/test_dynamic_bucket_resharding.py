@@ -547,6 +547,7 @@ def test_exec(config, ssh_con):
             raise TestExecError("Bucket metadata lost post resharding")
 
     if verification:
+        # Polarion CEPH-83571740, CEPH-83571799
         log.info("Test acls are preserved after a resharding operation.")
         reusable.verify_acl_preserved(bucket.name, bucket_id)
 

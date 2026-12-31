@@ -1,4 +1,4 @@
-# test case id: CEPH-9718
+# test case id: CEPH-9718, CEPH-9721, CEPH-9720
 config:
   container_count: 2
   objects_count: 20

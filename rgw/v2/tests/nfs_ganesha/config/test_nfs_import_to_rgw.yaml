@@ -1,0 +1,6 @@
+# script: test_nfs_import_to_rgw.py
+# Polarion ID: CEPH-10914
+config:
+  objects_count: 3
+  test_ops:
+    mount_path: /mnt/nfs1
